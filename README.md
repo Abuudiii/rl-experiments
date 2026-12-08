@@ -1,7 +1,7 @@
 # rl-experiments
 
 Reinforcement learning experiments, one per directory. Most were trained on AMD GPUs with ROCm; `ppo-mario/`,
-`grpo-rlhf-qwen/` and `fpv-racing/` on NVIDIA GPUs.
+`grpo-rlhf-qwen/`, `fpv-racing/` and `carla-worldmodel/` on NVIDIA GPUs.
 
 | Directory | What | Model |
 |---|---|---|
@@ -16,3 +16,4 @@ Reinforcement learning experiments, one per directory. Most were trained on AMD 
 | [`grpo-rlhf-qwen/`](grpo-rlhf-qwen/) | RLHF on Qwen2.5-1.5B: reward models from Anthropic's HH-RLHF human votes, then GRPO (TRL) rewarding helpful only, harmless only, or both | [helpful](https://huggingface.co/Abuudiii/grpo-Qwen2.5-1.5B-hh-rlhf-helpful), [harmless](https://huggingface.co/Abuudiii/grpo-Qwen2.5-1.5B-hh-rlhf-harmless), [combined](https://huggingface.co/Abuudiii/grpo-Qwen2.5-1.5B-hh-rlhf-combined) |
 | [`fpv-racing/`](fpv-racing/) | FPV drone gate racing in simulation: a PPO teacher flying from state (Crazyflow), then a camera-only CNN student trained by imitation (DAgger) on Unreal frames; the student completes three laps in 95.8% of held-out episodes | [hub](https://huggingface.co/Abuudiii/fpv-gate-racing) |
 | [`donkey-worldmodel/`](donkey-worldmodel/) | World-model RL: DreamerV3 learning to lap the Donkey Car simulator from a 64x64 camera, with the policy trained on imagined rollouts; completes 10 consecutive laps in 12 of 12 episodes on unseen scene variants after about 4 hours of simulated driving | - |
+| [`carla-worldmodel/`](carla-worldmodel/) | World-model RL in CARLA 0.9.16 (`Epic` quality): DreamerV3 (`size25m`, 128×128 front RGB + coarse GPS direction) trained across 5 towns with live AI traffic and random weather; 96.5% collision-free across 57 traffic eval episodes including zero-shot unseen `Town10HD` | - |

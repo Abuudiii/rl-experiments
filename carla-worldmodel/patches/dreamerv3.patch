@@ -1,0 +1,168 @@
+diff --git i/dreamerv3/agent.py w/dreamerv3/agent.py
+index 0cada34..1d6b316 100644
+--- i/dreamerv3/agent.py
++++ w/dreamerv3/agent.py
+@@ -79,7 +79,10 @@ class Agent(embodied.jax.Agent):
+ 
+     scales = self.config.loss_scales.copy()
+     rec = scales.pop('rec')
+-    scales.update({k: rec for k in dec_space})
++    rec_vec = scales.pop('rec_vec', rec)
++    scales.update({
++        k: rec if len(v.shape) == 3 else rec_vec
++        for k, v in dec_space.items()})
+     self.scales = scales
+ 
+   @property
+@@ -123,7 +126,11 @@ class Agent(embodied.jax.Agent):
+     if dec_carry:
+       dec_carry, dec_entry, recons = self.dec(dec_carry, feat, reset, **kw)
+     policy = self.pol(self.feat2tensor(feat), bdims=1)
+-    act = sample(policy)
++    if mode == 'eval':
++      # Evaluate with the policy's mean action; sampling adds noise to every control command.
++      act = jax.tree.map(lambda x: x.pred(), policy)
++    else:
++      act = sample(policy)
+     out = {}
+     out['finite'] = elements.tree.flatdict(jax.tree.map(
+         lambda x: jnp.isfinite(x).all(range(1, x.ndim)),
+diff --git i/dreamerv3/configs.yaml w/dreamerv3/configs.yaml
+index 786b67e..d5e8bda 100644
+--- i/dreamerv3/configs.yaml
++++ w/dreamerv3/configs.yaml
+@@ -35,6 +35,7 @@ defaults:
+     minecraft: {size: [64, 64], break_speed: 100.0, logs: False, length: 36000}
+     dmc: {size: [64, 64], repeat: 1, proprio: True, image: True, camera: -1}
+     loconav: {size: [64, 64], repeat: 1, camera: -1}
++    carla: {size: [64, 64], length: 1000, dt: 0.1, host: '127.0.0.1', port_base: 2000, port_stride: 10, tm_port_base: 8000, towns: '', traffic: 0, weather: 'ClearSunset', weather_rand: False, target_speed: 10.0, max_dist: 3.5, stall_steps: 120, steer_smooth: 0.4, steer_rate: 0.3, smooth_cost: 0.3, record: '', record_size: [640, 360], use_seed: True}
+ 
+   replay:
+     size: 5e6
+@@ -57,6 +58,7 @@ defaults:
+     eval_eps: 1
+     report_batches: 1
+     from_checkpoint: ''
++    from_checkpoint_regex: ''
+     episode_timeout: 180
+     actor_addr: 'localhost:{auto}'
+     replay_addr: 'localhost:{auto}'
+@@ -81,9 +83,10 @@ defaults:
+     expect_devices: 0
+     enable_policy: True
+     coordinator_address: ''
++    profiler: False
+ 
+   agent:
+-    loss_scales: {rec: 1.0, rew: 1.0, con: 1.0, dyn: 1.0, rep: 0.1, policy: 1.0, value: 1.0, repval: 0.3}
++    loss_scales: {rec: 1.0, rec_vec: 1.0, rew: 1.0, con: 1.0, dyn: 1.0, rep: 0.1, policy: 1.0, value: 1.0, repval: 0.3}
+     opt: {lr: 4e-5, agc: 0.3, eps: 1e-20, beta1: 0.9, beta2: 0.999, momentum: True, wd: 0.0, schedule: const, warmup: 1000, anneal: 0}
+     ac_grads: False
+     dyn:
+@@ -186,6 +189,17 @@ dmc_vision:
+   env.dmc.proprio: False
+   run: {steps: 1.1e6, train_ratio: 256}
+ 
++carla:
++  task: carla_Town10HD
++  run: {steps: 3e5, envs: 6, train_ratio: 64, debug: False, log_every: 60, report_every: 600, save_every: 300}
++  jax: {platform: cuda, prealloc: False}
++  replay.size: 1e6
++
++carla128:
++  env.carla.size: [128, 128]
++  agent.enc.simple.mults: [1, 2, 3, 4, 4]
++  agent.dec.simple.mults: [1, 2, 3, 4, 4]
++  agent.loss_scales.rec_vec: 50.0
+ bsuite:
+   task: bsuite_mnist/0
+   run: {envs: 1, save_every: -1, train_ratio: 1024}
+diff --git i/dreamerv3/main.py w/dreamerv3/main.py
+index 10476e8..c42b077 100644
+--- i/dreamerv3/main.py
++++ w/dreamerv3/main.py
+@@ -220,6 +220,7 @@ def make_env(config, index, **overrides):
+       'dm': 'embodied.envs.from_dmenv:FromDM',
+       'crafter': 'embodied.envs.crafter:Crafter',
+       'dmc': 'embodied.envs.dmc:DMC',
++      'carla': 'embodied.envs.carla:Carla',
+       'atari': 'embodied.envs.atari:Atari',
+       'atari100k': 'embodied.envs.atari:Atari',
+       'dmlab': 'embodied.envs.dmlab:DMLab',
+@@ -238,6 +239,8 @@ def make_env(config, index, **overrides):
+     ctor = getattr(module, cls)
+   kwargs = config.env.get(suite, {})
+   kwargs.update(overrides)
++  if suite == 'carla':
++    kwargs = {**kwargs, 'index': index}
+   if kwargs.pop('use_seed', False):
+     kwargs['seed'] = hash((config.seed, index)) % (2 ** 32 - 1)
+   if kwargs.pop('use_logdir', False):
+diff --git i/embodied/jax/agent.py w/embodied/jax/agent.py
+index ba90423..74b7893 100644
+--- i/embodied/jax/agent.py
++++ w/embodied/jax/agent.py
+@@ -172,13 +172,13 @@ class Agent(embodied.Agent):
+ 
+     self._split = jax.jit(
+         lambda xs: jax.tree.map(lambda x: list(x), xs),
+-        internal.local_sharding(self.policy_sharded),
+-        internal.local_sharding(self.policy_mirrored))
++        in_shardings=internal.local_sharding(self.policy_sharded),
++        out_shardings=internal.local_sharding(self.policy_mirrored))
+     self._stack = jax.jit(
+         lambda xs: jax.tree.map(
+             jnp.stack, xs, is_leaf=lambda x: isinstance(x, list)),
+-        internal.local_sharding(self.policy_mirrored),
+-        internal.local_sharding(self.policy_sharded))
++        in_shardings=internal.local_sharding(self.policy_mirrored),
++        out_shardings=internal.local_sharding(self.policy_sharded))
+ 
+     self._ckpt_groups = internal.grouped_ckpt_fns(
+         self.params, self.jaxcfg.ckpt_chunksize)
+diff --git i/embodied/jax/internal.py w/embodied/jax/internal.py
+index ae9047b..e886650 100644
+--- i/embodied/jax/internal.py
++++ w/embodied/jax/internal.py
+@@ -277,9 +277,13 @@ def ckpt_fn(params, compile=True):
+   keys = params.keys()
+   original = {k: params[k].sharding for k in keys}
+   inspec = {k: struct(params[k], original[k]) for k in keys}
+-  gather_fn = jax.jit(lambda x: x, (original,), mirrored).lower(inspec)
++  gather_fn = jax.jit(
++      lambda x: x, in_shardings=(original,),
++      out_shardings=mirrored).lower(inspec)
+   inspec = {k: struct(params[k], mirrored) for k in keys}
+-  shard_fn = jax.jit(lambda x: x, (mirrored,), original).lower(inspec)
++  shard_fn = jax.jit(
++      lambda x: x, in_shardings=(mirrored,),
++      out_shardings=original).lower(inspec)
+   if compile:
+     gather_fn = gather_fn.compile()
+     shard_fn = shard_fn.compile()
+diff --git i/embodied/jax/transform.py w/embodied/jax/transform.py
+index bc1b27e..986b694 100644
+--- i/embodied/jax/transform.py
++++ w/embodied/jax/transform.py
+@@ -53,7 +53,9 @@ def init(
+   if print_partition:
+     print_grouping(grouping)
+ 
+-  fn = jax.jit(fn, arg_shardings, params_sharding, static_argnums, None)
++  fn = jax.jit(
++      fn, in_shardings=arg_shardings, out_shardings=params_sharding,
++      static_argnums=static_argnums)
+   params = fn(*dummy_inputs)
+ 
+   return params, params_sharding
+@@ -129,7 +131,9 @@ def apply(
+         nn.LAYER_CALLBACK = old
+       return outs
+ 
+-  fn = jax.jit(fn, in_shardings, out_shardings, static_argnums, None, donate)
++  fn = jax.jit(
++      fn, in_shardings=in_shardings, out_shardings=out_shardings,
++      static_argnums=static_argnums, donate_argnums=donate)
+ 
+   return fn
+ 
