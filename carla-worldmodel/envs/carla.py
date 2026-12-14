@@ -62,8 +62,8 @@ class Carla(embodied.Env):
       self, task, index=0, size=(64, 64), length=1000, dt=0.1,
       host='127.0.0.1', port_base=2000, port_stride=10, tm_port_base=8000,
       towns='', traffic=0, weather='ClearSunset', weather_rand=False, target_speed=10.0,
-      max_dist=3.5, stall_steps=120, steer_smooth=0.4, steer_rate=0.3,
-      smooth_cost=0.3, record='', record_size=(640, 360), seed=0,
+      max_dist=3.5, stall_steps=120, steer_smooth=0.35, steer_rate=0.22,
+      smooth_cost=0.15, record='', record_size=(640, 360), seed=0,
       carla_dir='/tmp/absheikh_carla'):
     town_list = [t.strip() for t in str(towns).split(',') if t.strip()]
     self._town = town_list[int(index) % len(town_list)] if town_list else str(task)
@@ -102,6 +102,7 @@ class Carla(embodied.Env):
     self._q_chase = queue.Queue()
     self._q_over = queue.Queue()
     self._collision_impulse = 0.0
+    self._solid_line_hit = False
     self._done = True
     self._rec_log = None
     self._rec_count = 0
@@ -118,6 +119,8 @@ class Carla(embodied.Env):
         'log/speed': elements.Space(np.float32),
         'log/route_dist': elements.Space(np.float32),
         'log/lat_err': elements.Space(np.float32),
+        'log/solid_line': elements.Space(np.float32),
+        'log/tire_off': elements.Space(np.float32),
         'log/collision': elements.Space(np.float32),
         'log/offroad': elements.Space(np.float32),
         'log/steer_change': elements.Space(np.float32),
@@ -192,6 +195,11 @@ class Carla(embodied.Env):
     col = self._world.spawn_actor(col_bp, carla.Transform(), attach_to=self._ego)
     col.listen(self._on_collision)
     self._sensors.append(col)
+    # Lane-invasion sensor (penalises crossing solid/double/curb markings, not dashed passing lines).
+    li_bp = bp_lib.find('sensor.other.lane_invasion')
+    li = self._world.spawn_actor(li_bp, carla.Transform(), attach_to=self._ego)
+    li.listen(self._on_lane_invasion)
+    self._sensors.append(li)
 
     # Optional high-resolution multi-camera recording for demo videos.
     if self._record:
@@ -200,9 +208,9 @@ class Carla(embodied.Env):
       self._rec_dir = rec_dir
       self._rec_log = open(rec_dir / 'steps.jsonl', 'w')
       rw, rh = self._record_size
-      self._spawn_cam(rw, rh, 100, carla.Transform(carla.Location(x=2.0, z=1.45)), self._q_pilot)
-      self._spawn_cam(rw, rh, 95, carla.Transform(carla.Location(x=-6.0, z=2.8), carla.Rotation(pitch=-14)), self._q_chase)
-      self._spawn_cam(rw, rh, 90, carla.Transform(carla.Location(x=4.0, z=28.0), carla.Rotation(pitch=-90)), self._q_over)
+      self._spawn_cam(rw, rh, 100, carla.Transform(carla.Location(x=2.0, z=1.45)), self._q_pilot, bloom=0.15)
+      self._spawn_cam(rw, rh, 95, carla.Transform(carla.Location(x=-6.0, z=2.8), carla.Rotation(pitch=-14)), self._q_chase, bloom=0.15)
+      self._spawn_cam(rw, rh, 90, carla.Transform(carla.Location(x=4.0, z=28.0), carla.Rotation(pitch=-90)), self._q_over, bloom=0.15)
 
     if self._traffic > 0:
       self._spawn_traffic()
@@ -230,13 +238,17 @@ class Carla(embodied.Env):
     if vehicles:
       self._client.apply_batch([self._carla.command.DestroyActor(a) for a in vehicles])
 
-  def _spawn_cam(self, w, h, fov, tf, q):
+  def _spawn_cam(self, w, h, fov, tf, q, bloom=0.0):
     bp = self._world.get_blueprint_library().find('sensor.camera.rgb')
     bp.set_attribute('image_size_x', str(w))
     bp.set_attribute('image_size_y', str(h))
     bp.set_attribute('fov', str(fov))
     if bp.has_attribute('exposure_compensation'):
       bp.set_attribute('exposure_compensation', '-0.3')
+    if bp.has_attribute('bloom_intensity'):
+      bp.set_attribute('bloom_intensity', str(bloom))
+    if bp.has_attribute('lens_flare_intensity'):
+      bp.set_attribute('lens_flare_intensity', '0.0')
     cam = self._world.spawn_actor(bp, tf, attach_to=self._ego)
     cam.listen(q.put)
     self._sensors.append(cam)
@@ -272,6 +284,14 @@ class Carla(embodied.Env):
     imp = event.normal_impulse
     mag = math.sqrt(imp.x * imp.x + imp.y * imp.y + imp.z * imp.z)
     self._collision_impulse = max(self._collision_impulse, mag)
+  def _on_lane_invasion(self, event):
+    lm = self._carla.LaneMarkingType
+    solid_types = (lm.Solid, lm.SolidSolid, lm.SolidBroken, lm.BrokenSolid, lm.Curb, lm.Grass)
+    for m in event.crossed_lane_markings:
+      if m.type in solid_types:
+        self._solid_line_hit = True
+        break
+
 
   def _grab_all(self, fid):
     agent = _grab(self._q_agent, fid)
@@ -356,6 +376,7 @@ class Carla(embodied.Env):
       fid = self._world.tick()
       frames = self._grab_all(fid)
     self._collision_impulse = 0.0
+    self._solid_line_hit = False
     self._ego.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=0.0))
 
     self._done = False
@@ -437,6 +458,7 @@ class Carla(embodied.Env):
     throttle = max(0.0, self._accel)
     brake = max(0.0, -self._accel)
     self._collision_impulse = 0.0
+    self._solid_line_hit = False
     self._ego.apply_control(self._carla.VehicleControl(
         throttle=throttle, steer=self._steer, brake=brake, reverse=False))
 
@@ -458,22 +480,47 @@ class Carla(embodied.Env):
       self._best_dist = self._route_dist
       self._best_step = self._steps
 
+    # Check whether either front tire (x=+1.8m, y=±0.85m) leaves legal same-direction driving lanes.
+    eyaw = math.radians(tf.rotation.yaw)
+    cy, sy = math.cos(eyaw), math.sin(eyaw)
+    tire_off = False
+    for lat_off in (-0.85, 0.85):
+      tloc = self._carla.Location(
+          x=loc.x + 1.8 * cy - lat_off * sy,
+          y=loc.y + 1.8 * sy + lat_off * cy,
+          z=loc.z)
+      twp = self._map.get_waypoint(
+          tloc, project_to_road=False, lane_type=self._carla.LaneType.Driving)
+      if twp is None:
+        tire_off = True
+        break
+      tyaw = math.radians(twp.transform.rotation.yaw)
+      if not twp.is_junction and math.cos(eyaw - tyaw) < 0.0:
+        tire_off = True
+        break
+
+    solid_hit = self._solid_line_hit
     collided = self._collision_impulse > 5.0
-    # In traffic mode allow adjacent same-direction lanes up to 8 m from planned lane.
-    route_limit = max(self._max_dist, 8.0) if self._traffic > 0 else self._max_dist
+    # In traffic mode allow adjacent same-direction lane (3.5 m) + margin for overtakes,
+    # while terminating missed T-junction turns quickly.
+    route_limit = max(self._max_dist, 6.0) if self._traffic > 0 else self._max_dist
     offroad = (not on_lane) or (route_err > route_limit) or (cos_head < 0.0)
 
-    # Reward: forward route progress, penalized for overspeed, drifting off lane center, and wheel jerk.
-    progress = float(np.clip(ds, -1.0, 2.5))
+    # Multiplicative lane-centering & heading reward: centered driving pays up to 20x more
+    # than line-straddling without making on-road survival deeply negative (avoids early-exit
+    # local optima). Solid-line crossings get a bounded one-shot penalty; steering penalty
+    # targets sign reversals so smooth decisive turns remain cheap.
+    center_mult = max(0.05, 1.0 - (min(lane_err, 1.5) / 1.35) ** 2)
+    heading_mult = max(0.0, cos_head)
+    progress = max(0.0, float(np.clip(ds, 0.0, 2.5))) * center_mult * heading_mult
     overspeed = max(0.0, speed - self._target_speed)
-    heading_err = math.acos(float(np.clip(cos_head, -1.0, 1.0)))
     reward = (
         progress
-        - 0.2 * overspeed
-        - 0.15 * max(0.0, lane_err - 0.3)
-        - 0.1 * heading_err
+        - 0.15 * overspeed
+        - (0.5 if solid_hit else 0.0)
         - self._smooth_cost * self._steer_change
-        - 4.0 * (self._steer_change ** 2))
+        - 0.6 * (self._steer_change ** 2)
+        - 0.15 * self._steer_flip)
 
     terminal = collided or offroad
     if collided:
@@ -487,11 +534,13 @@ class Carla(embodied.Env):
     self._done = terminal or timeout
     return self._build_obs(
         frames, reward, is_last=self._done, is_terminal=terminal,
-        speed=speed, lat_err=lane_err, collided=collided, offroad=offroad)
+        speed=speed, lat_err=lane_err, collided=collided, offroad=offroad,
+        solid_hit=solid_hit, tire_off=tire_off)
 
   def _build_obs(
       self, frames, reward, is_first=False, is_last=False, is_terminal=False,
-      speed=0.0, lat_err=0.0, collided=False, offroad=False):
+      speed=0.0, lat_err=0.0, collided=False, offroad=False,
+      solid_hit=False, tire_off=False):
     agent_img, pilot_img, chase_img, over_img = frames
     tf = self._ego.get_transform()
 
@@ -530,6 +579,7 @@ class Carla(embodied.Env):
           lat_err=float(lat_err), route_dist=float(self._route_dist),
           gps_r1=float(r1), gps_f1=float(f1), ahead=ahead,
           collided=bool(collided), offroad=bool(offroad),
+          solid_hit=bool(solid_hit), tire_off=bool(tire_off),
           first=bool(is_first), last=bool(is_last), terminal=bool(is_terminal))
       self._rec_log.write(json.dumps(row) + '\n')
       self._rec_log.flush()
@@ -545,6 +595,8 @@ class Carla(embodied.Env):
         'log/speed': np.float32(speed),
         'log/route_dist': np.float32(self._route_dist),
         'log/lat_err': np.float32(lat_err),
+        'log/solid_line': np.float32(1.0 if solid_hit else 0.0),
+        'log/tire_off': np.float32(1.0 if tire_off else 0.0),
         'log/collision': np.float32(1.0 if collided else 0.0),
         'log/offroad': np.float32(1.0 if offroad else 0.0),
         'log/steer_change': np.float32(0.0 if is_first else self._steer_change),
