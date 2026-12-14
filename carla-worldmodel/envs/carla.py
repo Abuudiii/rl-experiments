@@ -64,7 +64,7 @@ class Carla(embodied.Env):
       towns='', traffic=0, weather='ClearSunset', weather_rand=False, target_speed=10.0,
       max_dist=3.5, stall_steps=120, steer_smooth=0.35, steer_rate=0.22,
       smooth_cost=0.15, record='', record_size=(640, 360), seed=0,
-      carla_dir='/tmp/absheikh_carla'):
+      carla_dir='/tmp/absheikh_carla', spawn_jitter=0.0):
     town_list = [t.strip() for t in str(towns).split(',') if t.strip()]
     self._town = town_list[int(index) % len(town_list)] if town_list else str(task)
     self._index = int(index)
@@ -86,6 +86,7 @@ class Carla(embodied.Env):
     self._record = str(record)
     self._record_size = tuple(int(x) for x in record_size)
     self._carla_dir = str(carla_dir)
+    self._spawn_jitter = float(spawn_jitter)
     self._rng = np.random.default_rng(int(seed) + 1009 * int(index))
 
     self._client = None
@@ -362,9 +363,21 @@ class Carla(embodied.Env):
     self._route = route
     self._wp_idx = 0
 
-    sp_lift = carla.Transform(
-        carla.Location(x=sp.location.x, y=sp.location.y, z=sp.location.z + 0.25),
-        sp.rotation)
+    sp_loc = carla.Location(x=sp.location.x, y=sp.location.y, z=sp.location.z + 0.25)
+    sp_rot = carla.Rotation(pitch=sp.rotation.pitch, yaw=sp.rotation.yaw, roll=sp.rotation.roll)
+    if self._spawn_jitter > 0.0 and self._rng.random() < 0.35:
+      lat_off = float(self._rng.uniform(-self._spawn_jitter, self._spawn_jitter))
+      yaw_off = float(self._rng.uniform(-10.0, 10.0))
+      sy = math.radians(sp.rotation.yaw)
+      cand = carla.Location(
+          x=sp.location.x - lat_off * math.sin(sy),
+          y=sp.location.y + lat_off * math.cos(sy),
+          z=sp.location.z + 0.25)
+      cwp = self._map.get_waypoint(cand, project_to_road=False, lane_type=carla.LaneType.Driving)
+      if cwp is not None and not cwp.is_junction:
+        sp_loc = cand
+        sp_rot = carla.Rotation(pitch=sp.rotation.pitch, yaw=sp.rotation.yaw + yaw_off, roll=sp.rotation.roll)
+    sp_lift = carla.Transform(sp_loc, sp_rot)
     self._ego.set_transform(sp_lift)
     self._ego.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
     self._ego.set_target_angular_velocity(carla.Vector3D(0.0, 0.0, 0.0))

@@ -1,7 +1,7 @@
-diff --git i/dreamerv3/agent.py w/dreamerv3/agent.py
-index 0cada34..1d6b316 100644
---- i/dreamerv3/agent.py
-+++ w/dreamerv3/agent.py
+diff --git a/dreamerv3/agent.py b/dreamerv3/agent.py
+index 0cada34..c2e33ab 100644
+--- a/dreamerv3/agent.py
++++ b/dreamerv3/agent.py
 @@ -79,7 +79,10 @@ class Agent(embodied.jax.Agent):
  
      scales = self.config.loss_scales.copy()
@@ -27,10 +27,102 @@ index 0cada34..1d6b316 100644
      out = {}
      out['finite'] = elements.tree.flatdict(jax.tree.map(
          lambda x: jnp.isfinite(x).all(range(1, x.ndim)),
-diff --git i/dreamerv3/configs.yaml w/dreamerv3/configs.yaml
-index 786b67e..d5e8bda 100644
---- i/dreamerv3/configs.yaml
-+++ w/dreamerv3/configs.yaml
+@@ -135,9 +142,9 @@ class Agent(embodied.jax.Agent):
+     return carry, act, out
+ 
+   def train(self, carry, data):
+-    carry, obs, prevact, stepid = self._apply_replay_context(carry, data)
++    carry, obs, prevact, act, stepid = self._apply_replay_context(carry, data)
+     metrics, (carry, entries, outs, mets) = self.opt(
+-        self.loss, carry, obs, prevact, training=True, has_aux=True)
++        self.loss, carry, obs, prevact, act, training=True, has_aux=True)
+     metrics.update(mets)
+     self.slowval.update()
+     outs = {}
+@@ -153,7 +160,7 @@ class Agent(embodied.jax.Agent):
+     carry = (*carry, {k: data[k][:, -1] for k in self.act_space})
+     return carry, outs, metrics
+ 
+-  def loss(self, carry, obs, prevact, training):
++  def loss(self, carry, obs, prevact, act, training):
+     enc_carry, dyn_carry, dec_carry = carry
+     reset = obs['is_first']
+     B, T = reset.shape
+@@ -234,6 +241,19 @@ class Agent(embodied.jax.Agent):
+       losses.update(los)
+       metrics.update(prefix(mets, 'reploss'))
+ 
++    # Optional supervised behavior cloning (offline pretraining; scale=0 in online RL).
++    if self.scales.get('bc', 0.0) > 0:
++      bc_mask = f32(~obs['is_last'])
++      bc_pol = self.pol(sg(self.feat2tensor(repfeat)), 2)
++      losses['bc'] = sum(
++          bc_pol[k].loss(sg(act[k])) for k in self.act_space) * bc_mask
++      bc_mse = sum(
++          jnp.square(bc_pol[k].pred() - sg(act[k])).mean(-1)
++          for k in self.act_space)
++      metrics['bc_mse'] = (bc_mse * bc_mask).sum() / jnp.maximum(bc_mask.sum(), 1.0)
++    else:
++      losses['bc'] = jnp.zeros((B, T), f32)
++
+     assert set(losses.keys()) == set(self.scales.keys()), (
+         sorted(losses.keys()), sorted(self.scales.keys()))
+     metrics.update({f'loss/{k}': v.mean() for k, v in losses.items()})
+@@ -248,7 +268,7 @@ class Agent(embodied.jax.Agent):
+     if not self.config.report:
+       return carry, {}
+ 
+-    carry, obs, prevact, _ = self._apply_replay_context(carry, data)
++    carry, obs, prevact, act, _ = self._apply_replay_context(carry, data)
+     (enc_carry, dyn_carry, dec_carry) = carry
+     B, T = obs['is_first'].shape
+     RB = min(6, B)
+@@ -256,7 +276,7 @@ class Agent(embodied.jax.Agent):
+ 
+     # Train metrics
+     _, (new_carry, entries, outs, mets) = self.loss(
+-        carry, obs, prevact, training=False)
++        carry, obs, prevact, act, training=False)
+     mets.update(mets)
+ 
+     # Grad norms
+@@ -314,10 +334,11 @@ class Agent(embodied.jax.Agent):
+     carry = (enc_carry, dyn_carry, dec_carry)
+     stepid = data['stepid']
+     obs = {k: data[k] for k in self.obs_space}
++    act = {k: data[k] for k in self.act_space}
+     prepend = lambda x, y: jnp.concatenate([x[:, None], y[:, :-1]], 1)
+     prevact = {k: prepend(prevact[k], data[k]) for k in self.act_space}
+     if not self.config.replay_context:
+-      return carry, obs, prevact, stepid
++      return carry, obs, prevact, act, stepid
+ 
+     K = self.config.replay_context
+     nested = elements.tree.nestdict(data)
+@@ -330,14 +351,15 @@ class Agent(embodied.jax.Agent):
+         self.dec.truncate(lhs(entries[2]), dec_carry))
+     rep_obs = {k: rhs(data[k]) for k in self.obs_space}
+     rep_prevact = {k: data[k][:, K - 1: -1] for k in self.act_space}
++    rep_act = {k: rhs(data[k]) for k in self.act_space}
+     rep_stepid = rhs(stepid)
+ 
+     first_chunk = (data['consec'][:, 0] == 0)
+-    carry, obs, prevact, stepid = jax.tree.map(
++    carry, obs, prevact, act, stepid = jax.tree.map(
+         lambda normal, replay: nn.where(first_chunk, replay, normal),
+-        (carry, rhs(obs), rhs(prevact), rhs(stepid)),
+-        (rep_carry, rep_obs, rep_prevact, rep_stepid))
+-    return carry, obs, prevact, stepid
++        (carry, rhs(obs), rhs(prevact), rhs(act), rhs(stepid)),
++        (rep_carry, rep_obs, rep_prevact, rep_act, rep_stepid))
++    return carry, obs, prevact, act, stepid
+ 
+   def _make_opt(
+       self,
+diff --git a/dreamerv3/configs.yaml b/dreamerv3/configs.yaml
+index 786b67e..5578118 100644
+--- a/dreamerv3/configs.yaml
++++ b/dreamerv3/configs.yaml
 @@ -35,6 +35,7 @@ defaults:
      minecraft: {size: [64, 64], break_speed: 100.0, logs: False, length: 36000}
      dmc: {size: [64, 64], repeat: 1, proprio: True, image: True, camera: -1}
@@ -55,7 +147,7 @@ index 786b67e..d5e8bda 100644
  
    agent:
 -    loss_scales: {rec: 1.0, rew: 1.0, con: 1.0, dyn: 1.0, rep: 0.1, policy: 1.0, value: 1.0, repval: 0.3}
-+    loss_scales: {rec: 1.0, rec_vec: 1.0, rew: 1.0, con: 1.0, dyn: 1.0, rep: 0.1, policy: 1.0, value: 1.0, repval: 0.3}
++    loss_scales: {rec: 1.0, rec_vec: 1.0, rew: 1.0, con: 1.0, dyn: 1.0, rep: 0.1, policy: 1.0, value: 1.0, repval: 0.3, bc: 0.0}
      opt: {lr: 4e-5, agc: 0.3, eps: 1e-20, beta1: 0.9, beta2: 0.999, momentum: True, wd: 0.0, schedule: const, warmup: 1000, anneal: 0}
      ac_grads: False
      dyn:
@@ -77,10 +169,10 @@ index 786b67e..d5e8bda 100644
  bsuite:
    task: bsuite_mnist/0
    run: {envs: 1, save_every: -1, train_ratio: 1024}
-diff --git i/dreamerv3/main.py w/dreamerv3/main.py
+diff --git a/dreamerv3/main.py b/dreamerv3/main.py
 index 10476e8..c42b077 100644
---- i/dreamerv3/main.py
-+++ w/dreamerv3/main.py
+--- a/dreamerv3/main.py
++++ b/dreamerv3/main.py
 @@ -220,6 +220,7 @@ def make_env(config, index, **overrides):
        'dm': 'embodied.envs.from_dmenv:FromDM',
        'crafter': 'embodied.envs.crafter:Crafter',
@@ -98,10 +190,10 @@ index 10476e8..c42b077 100644
    if kwargs.pop('use_seed', False):
      kwargs['seed'] = hash((config.seed, index)) % (2 ** 32 - 1)
    if kwargs.pop('use_logdir', False):
-diff --git i/embodied/jax/agent.py w/embodied/jax/agent.py
+diff --git a/embodied/jax/agent.py b/embodied/jax/agent.py
 index ba90423..74b7893 100644
---- i/embodied/jax/agent.py
-+++ w/embodied/jax/agent.py
+--- a/embodied/jax/agent.py
++++ b/embodied/jax/agent.py
 @@ -172,13 +172,13 @@ class Agent(embodied.Agent):
  
      self._split = jax.jit(
@@ -120,10 +212,10 @@ index ba90423..74b7893 100644
  
      self._ckpt_groups = internal.grouped_ckpt_fns(
          self.params, self.jaxcfg.ckpt_chunksize)
-diff --git i/embodied/jax/internal.py w/embodied/jax/internal.py
+diff --git a/embodied/jax/internal.py b/embodied/jax/internal.py
 index ae9047b..e886650 100644
---- i/embodied/jax/internal.py
-+++ w/embodied/jax/internal.py
+--- a/embodied/jax/internal.py
++++ b/embodied/jax/internal.py
 @@ -277,9 +277,13 @@ def ckpt_fn(params, compile=True):
    keys = params.keys()
    original = {k: params[k].sharding for k in keys}
@@ -140,10 +232,10 @@ index ae9047b..e886650 100644
    if compile:
      gather_fn = gather_fn.compile()
      shard_fn = shard_fn.compile()
-diff --git i/embodied/jax/transform.py w/embodied/jax/transform.py
+diff --git a/embodied/jax/transform.py b/embodied/jax/transform.py
 index bc1b27e..986b694 100644
---- i/embodied/jax/transform.py
-+++ w/embodied/jax/transform.py
+--- a/embodied/jax/transform.py
++++ b/embodied/jax/transform.py
 @@ -53,7 +53,9 @@ def init(
    if print_partition:
      print_grouping(grouping)

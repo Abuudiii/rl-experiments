@@ -4,51 +4,57 @@ A single DreamerV3 world-model agent (`size25m`, `128×128` front RGB camera + 7
 
 Trained on an 8× NVIDIA H100 80GB node: 6 headless `Epic`-quality CARLA 0.9.16 servers on GPUs 0–5 (synchronous lock-step mode, `dt = 0.1 s`) + DreamerV3 (JAX 0.12, CUDA 13) on GPU 6.
 
-![Zero-shot Town10HD 90-degree turn with live AI traffic](figures/demo_zeroshot.gif)
+![Zero-shot Town10HD 90-degree turn and waterfront curve with live AI traffic](figures/demo_zeroshot.gif)
 
-*Stage 2b zero-shot evaluation in unseen downtown `Town10HD` (wet sunset, 30 live AI vehicles): slowing smoothly and executing a 90° left turn through a yellow-box intersection (first 15 s of a 43.3 s / 171 m two-turn drive). Top: pilot camera with the exact `128×128` agent input inset, and chase camera. Bottom: overhead hawkeye camera, live GPS route map, and telemetry.*
+*Stage 3 (offline-to-online) zero-shot evaluation in unseen downtown `Town10HD` (random weather, 30 live AI vehicles): executing a 90° left intersection turn onto the waterfront curve at 25–33 km/h (`16–34 s` of a `57.5 s / 382 m` collision-free city loop). Top: pilot camera with the exact `128×128` agent input inset, and chase camera. Bottom: overhead hawkeye camera, live GPS route map, and telemetry.*
 
-![Town04 highway sweeping curve lane-keeping](figures/demo_highway.gif)
+![Town04 mountain highway 644m curve lane-keeping](figures/demo_highway.gif)
 
-*Stage 2b seen `Town04` highway with 35 live AI vehicles: holding lane center (`0.05–0.34 m` offset, `0` solid-line hits, `0` front-tire off-road, `0.0` reversals/s) through a sweeping left mountain curve with sunset camera bloom removed.*
+*Stage 3 seen `Town04` mountain highway with 35 live AI vehicles: cruising at `30–36 km/h` (`0.43 m` median lane offset, `0.004` avg wheel move/step, `0.1` reversals/s, `0` collisions) across a `77.0 s / 644 m` uninterrupted S-curve loop.*
 
-![World-model open-loop dreams](figures/dream_s2b.gif)
+![World-model open-loop dreams](figures/dream_s3.gif)
 
-*Stage 2b `128×128` world-model predictions at 693k steps (`image` loss `127–148`, `vector` loss `0.007`). Each column is a 3.2 s stretch (32 steps at 10 Hz): real frames (top), model output (middle), and per-pixel error (bottom; flat grey = exact match). Green border = rebuilding from real frames; red border = pure 1.6-second imagination from actions alone.*
+*Stage 3 `128×128` world-model predictions at 247k online steps (`image` loss `145`, `vector` loss `0.0074`). Each column is a 3.2 s stretch (32 steps at 10 Hz): real frames (top), model output (middle), and per-pixel error (bottom; flat grey = exact match). Green border = rebuilding from real frames; red border = pure 1.6-second imagination from actions alone (note moving cars ahead in columns 1–2).*
 
 ---
 
 ## Results
 
-### Stage 2b — Multiplicative lane-centering + responsive steering + no-bloom camera (`carla_s2b`, 693k steps, 2026-12-13/14)
+### Stage 3 — Autopilot-seeded offline-to-online DreamerV3 (`carla_s3`, 263k online steps, 2026-12-14)
 
-Trained simultaneously on `Town01, Town02, Town03, Town04, Town05, Town04` (2× highway weight, 35 live AI vehicles per town = 210 AI cars, 8 randomized weather/lighting presets). **`Town10HD` remained strictly unseen.**
+Instead of spending ~350k online steps crashing randomly from scratch (as in Stage 2b), Stage 3 uses a three-phase offline-to-online pipeline on the same 5 training towns (`Town01`–`Town05`, 210 AI cars, 8 random weathers; **`Town10HD` strictly held out**):
 
-Changes over Stage 2 after frame-by-frame video audit of Stage 2 (which revealed dashed-line straddling on `Town04`, guardrail drift under sunset bloom, and T-junction understeer in `Town10HD`):
+1. **Expert + recovery buffer (`scripts/collect_expert.py`, 14 min on 6 GPUs):** collected **102,626 steps** (162 episodes, `0.0%` collisions, `0.002 m` median lane offset, `426 m` avg / `1,010 m` max drive) using a pure-pursuit + 2-second traffic-yield controller inside `CarlaEnv`, with 35% of episodes spawned slightly off-center/angled (`±0.55 m`, `±9°`) so 100% of recorded recovery actions are clean.
+2. **Offline world-model + BC pretraining (`scripts/offline_pretrain.py`, 19 min on 1 H100):** 6,000 gradient updates (`6.14M` replayed steps, `loss_scales.bc = 1.0, policy = 0.0`) on the 102k buffer; `128×128` image loss dropped `1901 → 191`, GPS vector loss `0.906 → 0.011`, action MSE `0.119 → 0.047`.
+3. **Online DreamerV3 RL fine-tuning (`runs/carla_s3`, ~80 min for 263k online steps):** loaded the pretrained checkpoint and 102k replay buffer with `bc = 0.0, policy = 1.0` so pure DreamerV3 imagination fixes offline imitation drift and optimizes closed-loop survival.
 
-- **Multiplicative lane-centering & heading reward** (`progress × center_mult × heading_mult`, where `center_mult` drops from `1.0` at center to `0.05` past `1.32 m`), plus a one-shot `-0.5` solid-line penalty via CARLA's `sensor.other.lane_invasion`. *(An initial additive penalty stack `-2.0 tire_off - 1.5 solid - 0.55·lat²` caused an early-exit local minimum at ~26 steps; multiplicative shaping avoids negative on-road survival rewards.)*
-- **More responsive steering without sawing:** `steer_smooth=0.35`, `steer_rate=0.22`, `smooth_cost=0.15`, `-0.6·Δsteer²`, and `-0.15` specifically on sign reversals.
-- **Agent camera bloom & lens flare disabled** (`bloom_intensity=0.0`, `lens_flare_intensity=0.0`).
+#### Progression: Offline-Only BC vs. From-Scratch RL (Stage 2b) vs. Offline-to-Online (Stage 3)
 
-Deterministic evaluation (`pred()` mean action, 54 episodes total across 4 environments):
+| Pipeline | Online RL steps | `Town04` best / med dist | `Town04` speed & med lat | Unseen `Town10HD` best (weather) | Training median return |
+|---|---:|---|---|---|---:|
+| **Offline-only BC** *(Phase 2 baseline)* | 0 | 196 m / 33 m *(0/25 col)* | 26 km/h, 0.34 m | 92 m *(sunset, 3/26 col)* | — |
+| **Stage 2b** *(from-scratch DreamerV3)* | 693k | 202 m *(0/17 col)* | 14–18 km/h, 0.63 m | 171 m *(43.3 s, 2/16 col)* | 20.2 *(max 368.8)* |
+| **Stage 3** *(offline-to-online DreamerV3)* | **263k** *(~2.6× fewer)* | **644 m / 130 m** *(0/11 col)* | **30 km/h, 0.43 m** | **382 m** *(57.5 s, 1/11 col)* | **40.7** *(max 644.1)* |
 
-| Evaluation setting | Episodes | Collisions | Best continuous drive | Median lane offset | Avg wheel move / step | Reversals / s |
-|---|---:|---:|---|---:|---:|---:|
-| **Zero-shot unseen `Town10HD` + 30 AI cars (sunset)** | 11 | 1 | **123 m (63.4 s)** / `93.5 m` at `0.18 m` med lat | **0.36 m** | **0.006–0.016** | **0.0–0.4** |
-| **Zero-shot unseen `Town10HD` + 30 AI cars (random weather)** | 16 | 2 | **171 m (43.3 s)** *(two 90° left turns)* | 0.59 m | **0.007–0.035** | **0.0–0.7** |
-| **Seen `Town04` highway + 35 AI cars (sunset)** | 17 | **0** | **202 m (40.9 s)** / `154 m` at **`0.34 m` med lat** (`0` solid/tire) | **0.63 m** *(down from 1.0 m)* | **0.007–0.034** | **0.0–0.6** |
-| **Seen `Town03` city + 35 AI cars (random weather)** | 10 | **0** | **217 m (43.3 s, survived to cutoff)**, `0` solid/tire | **0.50 m** | **0.010–0.040** | **0.0–0.9** |
+#### Stage 3 deterministic evaluation (`pred()` mean action, 52 episodes across 4 environments)
 
-- **94.4% collision-free (51 / 54 episodes)** in live traffic, including **0 / 27 collisions** on `Town04` + `Town03`.
-- **Directly fixed the Stage 2 audit failures:** tracks sweeping `Town04` highway curves centered in-lane with zero glare, executes full 90° downtown intersection turns zero-shot in `Town10HD` (including the museum T-junction Stage 2 overshot), and yields smoothly (`19.7 → 11.9 km/h`) for crossing traffic in wet `Town03`.
-- **Tradeoff:** cautious cruising speed (`14–20 km/h` vs. Stage 2's `30–36 km/h`) because multiplicative centering makes slower cornering much safer.
+| Evaluation setting | Episodes | Collisions | Best continuous drive | Median drive | Median lane offset | Median speed | Avg wheel move / step | Reversals / s |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **Zero-shot unseen `Town10HD` + 30 AI cars (random weather)** | 11 | 1 | **382 m (57.5 s)** *(90° turn, waterfront curve, overpass, traffic braking)* | **61.9 m** | 0.64 m | 12.6 km/h *(best 24.0)* | **0.011–0.022** | **0.9–1.8** |
+| **Zero-shot unseen `Town10HD` + 30 AI cars (fixed sunset)** | 14 | 6 | 65 m (8.9 s) / 64 m (28.0 s) | 13.9 m | 0.32 m | 2.1 km/h | 0.011–0.052 | 0.6–3.8 |
+| **Seen `Town04` highway + 35 AI cars (sunset)** | 11 | **0** | **644 m (77.0 s, survived cutoff)** *(0 col, 2 tire-off / 770 steps)* | **129.5 m** | **0.43 m** | **22.5 km/h** *(best 30.3, max 36.1)* | **0.004–0.012** | **0.0–0.5** |
+| **Seen `Town03` city + 35 AI cars (random weather)** | 16 | 3 | **251 m (39.2 s)** *(surface → dark tunnel curve, 0 solid hits)* | **76.8 m** | **0.51 m** | **22.2 km/h** *(max 43.9)* | **0.008–0.012** | **0.6–1.7** |
 
-![Stage 2b learning curve](figures/curve_s2b.png)
+- **Fixes both offline BC drift and Stage 2b's slow speed:** offline-only BC drifted off-road at a median of `33 m` on `Town04` despite `0.34 m` centering; 263k steps of online DreamerV3 fine-tuning raised median `Town04` distance **4×** (`33 m → 130 m`), best highway drive to **644 m (77 s, survived to cutoff)** at **30.3 km/h**, and unseen `Town10HD` best drive to **382 m (57.5 s)** with **2× Stage 2b's median training return** in **2.6× fewer online steps**.
+- **Honest caveat on fixed-sunset `Town10HD`:** performance was notably weaker on the fixed `ClearSunset` zero-shot seed (`6/14` collisions, median `13.9 m`, slow starts) than on randomized-weather `Town10HD` (`1/11` collisions, `61.9 m` median, `382 m` best), indicating sensitivity to low-angle sun/shadow glare and tight downtown spawn density on an unseen town.
+
+![Stage 3 learning curve](figures/curve_s3.png)
 
 ### Earlier stages
 
-- **Stage 2 (`carla_s2`, 353k steps):** `55 / 57` collision-free, faster cruising (`30–36 km/h`, up to `366 m` on `Town04` and `202 m` zero-shot on `Town10HD`), `0.008–0.019` `dsteer`. Video audit showed 18 s white-line straddling + guardrail drift under sunset bloom on `Town04` and understeer across a 90° T-junction in `Town10HD`.
-- **Stage 1 (`carla_s1`, 352k steps, empty `Town10HD`):** `0 / 44` collisions, up to `483 m (51.4 s)` and score `551 (80.9 s)`. Exposed steering thrashing (`dsteer=0.280`, `6.5–7.5` reversals/s) and missed 90° turns from unweighted vector loss (`rec_vec: 1 → 50` cut vector loss from `0.044` to `0.018`, then `0.007` in Stage 2b).
+- **Stage 2b (`carla_s2b`, 693k steps from scratch):** multiplicative lane centering + no-bloom camera + responsive steering; `51 / 54` (94.4%) collision-free (`0/27` on `Town04`+`Town03`), up to `217 m` on `Town03`, `202 m` on `Town04`, and `171 m` (two 90° turns) zero-shot on `Town10HD`, at cautious speeds (`14–20 km/h`).
+- **Stage 2 (`carla_s2`, 353k steps from scratch):** `55 / 57` collision-free, `30–36 km/h` (up to `366 m` on `Town04`), exposed 18 s dashed-line straddling, guardrail drift under sunset bloom, and T-junction understeer.
+- **Stage 1 (`carla_s1`, 352k steps, empty `Town10HD`):** `0 / 44` collisions, up to `483 m (51.4 s)`. Exposed steering thrashing (`dsteer=0.280`, `6.5–7.5` reversals/s) and unweighted GPS vector loss (`rec_vec: 1 → 50` cut vector loss `0.044 → 0.0074`).
 ---
 
 ## Setup & architecture
@@ -58,7 +64,7 @@ Deterministic evaluation (`pred()` mean action, 54 episodes total across 4 envir
   - `vector` (7 floats): `[speed / target_speed, steer, accel, gps_fwd_10m / 15, gps_right_10m / 15, gps_fwd_24m / 30, gps_right_24m / 30]` — coarse forward GPS direction cues (no lane-error or obstacle coordinates).
 - **Actions:** `[steer, throttle_or_brake]` in `[-1, 1]²`, with low-pass steering filter + rate limit and deterministic `pred()` action at evaluation.
 - **Reward (Stage 2b):** multiplicative forward progress (`max(0, ds) × center_mult × heading_mult`, where `center_mult = max(0.05, 1 − (min(lat, 1.5)/1.35)²)`), minus overspeed (`0.15 × max(0, v − 10)`), one-shot solid-line invasion (`-0.5`), and steering smoothness (`0.15|Δs| + 0.6(Δs)² + 0.15·reversal`). Collision = `-20` terminal; off-road / oncoming / route stray (>6.0 m in traffic) = `-10` terminal.
-- **Stack:** CARLA `0.9.16` (UE4.26, native Python 3.12 wheel + NumPy 2), `danijar/dreamerv3` (`e01491f`) + `patches/dreamerv3.patch` (JAX 0.12 keyword `jax.jit`, `mode == 'eval'` mean action, `loss_scales.rec_vec`, `carla` / `carla128` configs).
+- **Stack:** CARLA `0.9.16` (UE4.26, native Python 3.12 wheel + NumPy 2), `danijar/dreamerv3` (`e01491f`) + `patches/dreamerv3.patch` (JAX 0.12 keyword `jax.jit`, `mode == 'eval'` mean action, `loss_scales.rec_vec`, optional masked `loss_scales.bc` for offline pretraining, `carla` / `carla128` configs).
 
 ---
 
@@ -74,20 +80,26 @@ bash ../fpv-racing/scripts/node_step.sh carla_epic6 128 <<'EOF'
 exec bash scripts/carla_servers.sh 2000 10 0,1,2,3,4,5 Epic
 EOF
 
-# Train Stage 2 (5 towns + 35 live AI cars each + random weather; GPU 6)
-bash ../fpv-racing/scripts/node_step.sh train_s2 128 <<'EOF'
-export PYTHONUNBUFFERED=1 XLA_PYTHON_CLIENT_PREALLOCATE=false CUDA_VISIBLE_DEVICES=6
-export JAX_COMPILATION_CACHE_DIR=/tmp/absheikh_carla/cache/jax
-mkdir -p "$JAX_COMPILATION_CACHE_DIR" && cd dreamerv3
-exec ../.venv/bin/python dreamerv3/main.py \
-  --logdir ../runs/carla_s2 --configs carla carla128 size25m \
-  --task carla_Town01 --seed 0 \
-  --env.carla.towns Town01,Town02,Town03,Town04,Town05,Town03 \
-  --env.carla.traffic 35 --env.carla.weather_rand True \
-  --env.carla.max_dist 4.5 --env.carla.target_speed 10.0 --env.carla.stall_steps 150 \
-  --env.carla.steer_smooth 0.25 --env.carla.steer_rate 0.12 --env.carla.smooth_cost 1.5 \
-  --script parallel --run.actor_batch 1 --run.eval_envs 0 --run.steps 360000
-EOF
+# Stage 3 Phase 1: Collect ~100k expert + off-center recovery steps across 6 Epic servers (~14 min)
+.venv/bin/python scripts/collect_expert.py \
+  --out runs/carla_s3_expert/replay --envs 6 --steps-per-env 16800 \
+  --towns Town01,Town02,Town03,Town04,Town05,Town04 --traffic 35 --spawn-jitter 0.55
+
+# Stage 3 Phase 2: Offline world-model + critic + BC pretraining on 1 H100 (~19 min)
+CUDA_VISIBLE_DEVICES=6 .venv/bin/python scripts/offline_pretrain.py \
+  --expert-dir runs/carla_s3_expert/replay --offline-dir runs/carla_s3_offline \
+  --online-dir runs/carla_s3 --updates 6000
+
+# Stage 3 Phase 3: Online DreamerV3 RL fine-tuning from pretrained checkpoint + seeded replay buffer
+CKPT=$(cat runs/carla_s3_offline/ckpt/agent/latest)
+CUDA_VISIBLE_DEVICES=6 .venv/bin/python dreamerv3/dreamerv3/main.py \
+  --logdir runs/carla_s3 --configs carla carla128 size25m --task carla_Town01 \
+  --run.from_checkpoint "runs/carla_s3_offline/ckpt/agent/$CKPT" \
+  --env.carla.towns Town01,Town02,Town03,Town04,Town05,Town04 \
+  --env.carla.traffic 35 --env.carla.weather_rand True --env.carla.stall_steps 150 \
+  --env.carla.steer_smooth 0.35 --env.carla.steer_rate 0.22 --env.carla.smooth_cost 0.15 \
+  --agent.loss_scales.bc 0.0 --agent.loss_scales.policy 1.0 \
+  --script parallel --run.envs 6 --run.eval_envs 0 --run.train_ratio 64
 ```
 
 Evaluate and record native 4-panel HD video (pilot 640×360 + exact agent 128×128 inset + chase + overhead hawkeye, all ticked in lock-step):
