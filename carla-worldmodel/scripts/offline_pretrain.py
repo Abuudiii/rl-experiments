@@ -33,6 +33,7 @@ def main():
   ap.add_argument('--repval_scale', type=float, default=0.3)
   ap.add_argument('--train_ratio', type=float, default=64.0)
   ap.add_argument('--seed', type=int, default=0)
+  ap.add_argument('--seed_replay_only', action='store_true', help='Skip training and only write online ckpt/replay from src_replay')
   args = ap.parse_args()
 
   import elements
@@ -77,7 +78,7 @@ def main():
   # Construct obs/act spaces directly without touching CARLA.
   obs_space = {
       'image': elements.Space(np.uint8, (128, 128, 3)),
-      'vector': elements.Space(np.float32, (7,)),
+      'vector': elements.Space(np.float32, (9,)),
       'reward': elements.Space(np.float32),
       'is_first': elements.Space(bool),
       'is_last': elements.Space(bool),
@@ -117,72 +118,76 @@ def main():
   )
   replay.load()
   print(f'Loaded replay: {len(replay)} items across {len(replay.chunks)} chunks', flush=True)
+  if not args.seed_replay_only:
+    from functools import partial as bind
 
-  from functools import partial as bind
+    def make_stream(mode):
+      fn = bind(replay.sample, config.batch_size, mode)
+      st = embodied.streams.Stateless(fn)
+      return iter(agent.stream(embodied.streams.Consec(
+          st,
+          length=config.batch_length if mode == 'train' else config.report_length,
+          consec=config.consec_train if mode == 'train' else config.consec_report,
+          prefix=config.replay_context,
+          strict=(mode == 'train'),
+          contiguous=True)))
 
-  def make_stream(mode):
-    fn = bind(replay.sample, config.batch_size, mode)
-    st = embodied.streams.Stateless(fn)
-    return iter(agent.stream(embodied.streams.Consec(
-        st,
-        length=config.batch_length if mode == 'train' else config.report_length,
-        consec=config.consec_train if mode == 'train' else config.consec_report,
-        prefix=config.replay_context,
-        strict=(mode == 'train'),
-        contiguous=True)))
+    stream = make_stream('train')
+    carry = agent.init_train(config.batch_size)
 
-  stream = make_stream('train')
-  carry = agent.init_train(config.batch_size)
+    cp_agent = elements.Checkpoint(elements.Path(offline_dir) / 'ckpt/agent')
+    cp_agent.agent = agent
+    metrics_path = offline_dir / 'metrics.jsonl'
+    t0 = time.time()
+    t_log = t0
+    agg = elements.Agg()
+    batch_steps = config.batch_size * batlen
 
-  cp_agent = elements.Checkpoint(elements.Path(offline_dir) / 'ckpt/agent')
-  cp_agent.agent = agent
-  metrics_path = offline_dir / 'metrics.jsonl'
-  t0 = time.time()
-  t_log = t0
-  agg = elements.Agg()
-  batch_steps = config.batch_size * batlen
+    for upd in range(1, args.updates + 1):
+      batch = next(stream)
+      carry, outs, mets = agent.train(carry, batch)
+      if 'replay' in outs:
+        replay.update(outs['replay'])
+      agg.add(mets)
 
-  for upd in range(1, args.updates + 1):
-    batch = next(stream)
-    carry, outs, mets = agent.train(carry, batch)
-    if 'replay' in outs:
-      replay.update(outs['replay'])
-    agg.add(mets)
+      if upd % args.log_every == 0 or upd == args.updates:
+        now = time.time()
+        dt = max(1e-3, now - t_log)
+        fps = (args.log_every if upd % args.log_every == 0 else upd % args.log_every) * batch_steps / dt
+        res = {k: float(v) for k, v in agg.result().items() if np.ndim(v) == 0}
+        row = {'update': upd, 'replayed': upd * batch_steps, 'fps_train': round(fps, 1), **res}
+        with metrics_path.open('a') as f:
+          f.write(json.dumps(row) + '\n')
+        print(
+            f'[offline {upd:5d}/{args.updates}] fps={fps:6.1f} '
+            f'img={res.get("loss/image", 0):6.1f} vec={res.get("loss/vector", 0):.4f} '
+            f'rew={res.get("loss/rew", 0):.3f} con={res.get("loss/con", 0):.4f} '
+            f'dyn={res.get("loss/dyn", 0):.3f} bc={res.get("loss/bc", 0):.3f} '
+            f'bc_mse={res.get("bc_mse", 0):.5f}',
+            flush=True)
+        t_log = now
 
-    if upd % args.log_every == 0 or upd == args.updates:
-      now = time.time()
-      dt = max(1e-3, now - t_log)
-      fps = (args.log_every if upd % args.log_every == 0 else upd % args.log_every) * batch_steps / dt
-      res = {k: float(v) for k, v in agg.result().items() if np.ndim(v) == 0}
-      row = {'update': upd, 'replayed': upd * batch_steps, 'fps_train': round(fps, 1), **res}
-      with metrics_path.open('a') as f:
-        f.write(json.dumps(row) + '\n')
-      print(
-          f'[offline {upd:5d}/{args.updates}] fps={fps:6.1f} '
-          f'img={res.get("loss/image", 0):6.1f} vec={res.get("loss/vector", 0):.4f} '
-          f'rew={res.get("loss/rew", 0):.3f} con={res.get("loss/con", 0):.4f} '
-          f'dyn={res.get("loss/dyn", 0):.3f} bc={res.get("loss/bc", 0):.3f} '
-          f'bc_mse={res.get("bc_mse", 0):.5f}',
-          flush=True)
-      t_log = now
+      if upd % args.save_every == 0 or upd == args.updates:
+        cp_agent.save()
 
-    if upd % args.save_every == 0 or upd == args.updates:
-      cp_agent.save()
+    # Run one open-loop world-model report video for visual sanity check.
+    rep_stream = make_stream('report')
+    rep_carry = agent.init_report(config.batch_size)
+    rep_batch = next(rep_stream)
+    _, rep_mets = agent.report(rep_carry, rep_batch)
+    if 'openloop/image' in rep_mets:
+      vid = np.asarray(rep_mets['openloop/image'])
+      np.save(str(offline_dir / 'dream_offline.npy'), vid)
+      print(f'Saved open-loop offline dream array: {offline_dir / "dream_offline.npy"} {vid.shape}', flush=True)
 
-  # Run one open-loop world-model report video for visual sanity check.
-  rep_stream = make_stream('report')
-  rep_carry = agent.init_report(config.batch_size)
-  rep_batch = next(rep_stream)
-  _, rep_mets = agent.report(rep_carry, rep_batch)
-  if 'openloop/image' in rep_mets:
-    vid = np.asarray(rep_mets['openloop/image'])
-    np.save(str(offline_dir / 'dream_offline.npy'), vid)
-    print(f'Saved open-loop offline dream array: {offline_dir / "dream_offline.npy"} {vid.shape}', flush=True)
-
-  # Flush refreshed RSSM bookmarks back to disk and write online ckpt/replay.
-  replay.saved.clear()
-  replay.save()
-
+    # Flush refreshed RSSM bookmarks back to disk (must also clear per-chunk .saved flags).
+    for ch in replay.chunks.values():
+      ch.saved = False
+    replay.saved.clear()
+    replay.save()
+  else:
+    t0 = time.time()
+    print(f'Seed-replay-only mode: preserving existing agent ckpt in {offline_dir}', flush=True)
   replay_eval = embodied.replay.Replay(
       length=config.consec_report * config.report_length + config.replay_context,
       capacity=int(config.replay.size // 10),

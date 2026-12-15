@@ -127,7 +127,7 @@ index 786b67e..5578118 100644
      minecraft: {size: [64, 64], break_speed: 100.0, logs: False, length: 36000}
      dmc: {size: [64, 64], repeat: 1, proprio: True, image: True, camera: -1}
      loconav: {size: [64, 64], repeat: 1, camera: -1}
-+    carla: {size: [64, 64], length: 1000, dt: 0.1, host: '127.0.0.1', port_base: 2000, port_stride: 10, tm_port_base: 8000, towns: '', traffic: 0, weather: 'ClearSunset', weather_rand: False, target_speed: 10.0, max_dist: 3.5, stall_steps: 120, steer_smooth: 0.35, steer_rate: 0.22, smooth_cost: 0.15, record: '', record_size: [640, 360], use_seed: True}
++    carla: {size: [64, 64], length: 1000, dt: 0.1, host: '127.0.0.1', port_base: 2000, port_stride: 10, tm_port_base: 8000, towns: '', traffic: 0, weather: 'ClearSunset', weather_rand: False, target_speed: 10.0, max_dist: 3.2, stall_steps: 120, steer_smooth: 0.65, steer_rate: 0.16, smooth_cost: 0.10, record: '', record_size: [640, 360], use_seed: True}
  
    replay:
      size: 5e6

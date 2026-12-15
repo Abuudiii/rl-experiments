@@ -43,26 +43,18 @@ def expert_action(env):
   idx = env._wp_idx
   n = len(route)
 
-  # Speed-adaptive lookahead along the planned route.
-  la_dist = float(np.clip(4.2 + 0.48 * speed, 4.5, 10.5))
-  la_idx = idx
-  acc = 0.0
-  while la_idx < n - 1 and acc < la_dist:
-    acc += route[la_idx].transform.location.distance(route[la_idx + 1].transform.location)
-    la_idx += 1
-  f_la, r_la = _ego_vec(tf, route[la_idx].transform.location)
+  # Smooth interpolated lookahead + close cross-track damping for dead-center lane keeping.
+  la_dist = float(np.clip(4.5 + 0.45 * speed, 4.5, 11.0))
+  f_la, r_la = _ego_vec(tf, env._sample_route_ahead(la_dist))
   alpha = math.atan2(r_la, max(f_la, 0.8))
-
-  # Cross-track damping toward immediate route centerline.
-  _, r0 = _ego_vec(tf, route[idx].transform.location)
-  s_des = float(np.clip(1.30 * alpha + 0.16 * np.clip(r0, -2.0, 2.0), -0.85, 0.85))
+  _, r0 = _ego_vec(tf, env._sample_route_ahead(0.0))
+  s_des = float(np.clip(1.15 * alpha + 0.30 * np.clip(r0, -2.0, 2.0), -0.85, 0.85))
 
   # Curve & junction speed planning over the next ~24 m.
   max_ang = 0.0
   near_junc = False
-  for k in (3, 6, 9, 12):
-    j = min(n - 1, idx + k)
-    fk, rk = _ego_vec(tf, route[j].transform.location)
+  for dist_k in (6.0, 12.0, 18.0, 24.0):
+    fk, rk = _ego_vec(tf, env._sample_route_ahead(dist_k))
     max_ang = max(max_ang, abs(math.atan2(rk, max(fk, 1.0))))
   for k in range(0, 8):
     if route[min(n - 1, idx + k)].is_junction:
@@ -122,9 +114,8 @@ def expert_action(env):
   steer_req = float(np.clip(
       env._steer + (s_des - env._steer) / max(env._steer_smooth, 0.05), -1.0, 1.0))
   tb_req = float(np.clip(
-      env._accel + (tb_des - env._accel) / 0.5, -1.0, 1.0))
+      env._accel + (tb_des - env._accel) / 0.4, -1.0, 1.0))
   return np.array([steer_req, tb_req], dtype=np.float32)
-
 
 def worker_fn(worker_id, args, ret_q):
   import embodied
@@ -147,11 +138,11 @@ def worker_fn(worker_id, args, ret_q):
       weather='ClearSunset',
       weather_rand=args.weather_rand,
       target_speed=args.target_speed,
-      max_dist=3.5,
+      max_dist=3.2,
       stall_steps=args.stall_steps,
-      steer_smooth=0.35,
-      steer_rate=0.22,
-      smooth_cost=0.15,
+      steer_smooth=0.65,
+      steer_rate=0.16,
+      smooth_cost=0.10,
       seed=args.seed,
       spawn_jitter=args.spawn_jitter,
   )
@@ -246,7 +237,12 @@ def worker_fn(worker_id, args, ret_q):
     ret_q.put((worker_id, saved_steps, ep_stats, traceback.format_exc()))
   finally:
     env.close()
-
+    ret_q.close()
+    ret_q.join_thread()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    import os
+    os._exit(0)
 
 def main():
   ap = argparse.ArgumentParser()
@@ -260,7 +256,7 @@ def main():
   ap.add_argument('--length', type=int, default=1000)
   ap.add_argument('--stall_steps', type=int, default=150)
   ap.add_argument('--target_speed', type=float, default=10.5)
-  ap.add_argument('--spawn_jitter', type=float, default=0.55)
+  ap.add_argument('--spawn_jitter', type=float, default=0.75)
   ap.add_argument('--host', default='127.0.0.1')
   ap.add_argument('--port_base', type=int, default=2000)
   ap.add_argument('--port_stride', type=int, default=10)
